@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+
 
 # (positions per split, positions per inner step); measured on RTX PRO 6000 at
 # 2,051 positions per row: FP4 8 rows 13.8 us, 4 rows 11.0 us; BF16 8 rows 22.1 us.
@@ -33,7 +35,51 @@ def _e2m1_times_scale(nib, scale):
 
 
 @triton.jit
-def _load_fp4_rows(CODES, SCALES, kv_row, valid, HALF: tl.constexpr):
+def _decode_fp4_pair_sm90(byte, scale):
+    # E2M1 * finite E4M3 is exactly representable in BF16. PRMT builds
+    # both E2M1 values, then Hopper converts the scale and multiplies pairs.
+    packed = tl.inline_asm_elementwise(
+        """
+        {
+          .reg .b32 sel, val, signs, sc, lo, hi;
+          .reg .b16 sc8, sc16, pad16;
+          .reg .f32 f;
+          and.b32 sel, $1, 0x77;
+          prmt.b32 lo, 0xc0800000, 0xc0804000, sel;
+          prmt.b32 hi, 0x3f3f3f00, 0x40404040, sel;
+          prmt.b32 val, lo, hi, 0x5140;
+          and.b32 signs, $1, 8;
+          shl.b32 signs, signs, 12;
+          and.b32 sc, $1, 0x80;
+          shl.b32 sc, sc, 24;
+          or.b32 signs, signs, sc;
+          or.b32 val, val, signs;
+          shl.b32 sc, $2, 8;
+          or.b32 sc, sc, $2;
+          cvt.u16.u32 sc8, sc;
+          cvt.rn.f16x2.e4m3x2 sc, sc8;
+          mov.b32 {sc16, pad16}, sc;
+          cvt.f32.f16 f, sc16;
+          cvt.rn.bf16x2.f32 sc, f, f;
+          mul.bf16x2 $0, val, sc;
+        }
+        """,
+        constraints="=r,r,r",
+        args=[byte, scale],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    return (
+        packed.to(tl.uint16).to(tl.bfloat16, bitcast=True),
+        (packed >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True),
+    )
+
+
+@triton.jit
+def _load_fp4_rows(
+    CODES, SCALES, kv_row, valid, HALF: tl.constexpr, SM90: tl.constexpr = False
+):
     """Even/odd dimensions [BLOCK_N, HALF] of the selected FP4 rows, in BF16."""
     cols = tl.arange(0, HALF)
     vmask = valid[:, None]
@@ -44,14 +90,20 @@ def _load_fp4_rows(CODES, SCALES, kv_row, valid, HALF: tl.constexpr):
     sc = tl.load(
         SCALES + kv_row[:, None] * (HALF // 8) + sc_cols[None, :], mask=vmask, other=0
     )
-    sc = sc.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    if SM90:
+        sc = sc.to(tl.int32)
+    else:
+        sc = sc.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     sc = tl.reshape(
         tl.broadcast_to(sc[:, :, None], (sc.shape[0], HALF // 8, 8)),
         (sc.shape[0], HALF),
     )
-    lo = _e2m1_times_scale(byte & 15, sc).to(tl.bfloat16)
-    hi = _e2m1_times_scale(byte >> 4, sc).to(tl.bfloat16)
-    return lo, hi
+    if SM90:
+        return _decode_fp4_pair_sm90(byte, sc)
+    else:
+        lo = _e2m1_times_scale(byte & 15, sc).to(tl.bfloat16)
+        hi = _e2m1_times_scale(byte >> 4, sc).to(tl.bfloat16)
+        return lo, hi
 
 
 @triton.jit
@@ -93,6 +145,7 @@ def _qsa_fp4_split_kernel(
     BLOCK_N: tl.constexpr,
     FP4: tl.constexpr,
     PAGE: tl.constexpr,
+    SM90_FP4: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -129,7 +182,7 @@ def _qsa_fp4_split_kernel(
             # HND pool [pages, heads_kv, PAGE, D]: a page holds each head's rows together.
             kv_row = ((slot // PAGE) * HEADS_KV + kvh) * PAGE + slot % PAGE
         if FP4:
-            k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF)
+            k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF, SM90_FP4)
         else:
             k_lo, k_hi = _load_bf16_rows(KC, kv_row, valid, HALF)
         s = tl.dot(q_even, tl.trans(k_lo)) + tl.dot(q_odd, tl.trans(k_hi))
@@ -140,7 +193,7 @@ def _qsa_fp4_split_kernel(
         alpha = tl.exp(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         if FP4:
-            v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid, HALF)
+            v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid, HALF, SM90_FP4)
         else:
             v_lo, v_hi = _load_bf16_rows(VC, kv_row, valid, HALF)
         pb = p.to(tl.bfloat16)
@@ -209,6 +262,12 @@ def qsa_fp4_sparse_decode(
         raise ValueError(f"qsa_fp4_sparse_decode needs BF16 queries, got {q.dtype}")
     fp4 = k_scales is not None
     rows, heads_q, dim = q.shape
+    sm90_fp4 = (
+        fp4
+        and dim == 256
+        and envs.SGLANG_QSA_FP4_SM90_KERNEL.get()
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+    )
     hnd = k_codes.dim() == 4
     if hnd and fp4:
         raise ValueError("an FP4 pool must be [slots, heads_kv, D/2]")
@@ -255,6 +314,7 @@ def qsa_fp4_sparse_decode(
         BLOCK_N=block_n,
         FP4=fp4,
         PAGE=page,
+        SM90_FP4=sm90_fp4,
         num_warps=4,
     )
     _qsa_fp4_merge_kernel[(rows * heads_q,)](

@@ -10,17 +10,30 @@ from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import qsa_fp4_sparse_de
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequantize_compressed_kv_fp4,
 )
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    _native_fp4_sparse_decode_supported,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 # A marker, not pytest.skip(): the suite runs this file as a script.
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
-    reason="SM120 required",
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((9, 0), (12, 0))
+    ),
+    reason="SM90 or SM120 required",
 )
 
 HQ, HKV, D, TOPK, CTX = 16, 2, 256, 2051, 4096
+
+
+def test_native_sparse_decode_supported():
+    assert _native_fp4_sparse_decode_supported()
+    assert _native_fp4_sparse_decode_supported(fp4=False) == (
+        torch.cuda.get_device_capability() == (12, 0)
+    )
 
 
 def _setup(rows, seed):
@@ -137,6 +150,95 @@ def test_qsa_sparse_decode_cuda_graph():
         captured = qsa_fp4_sparse_decode(*args)
     g.replay()
     assert torch.equal(captured, expected)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)),
+    reason="SM90 required",
+)
+@torch.inference_mode()
+def test_sm90_fp4_pair_all_codes_and_finite_scales():
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
+        _decode_fp4_pair_sm90,
+    )
+
+    @triton.jit
+    def decode(C, S, O, N: tl.constexpr):
+        i = tl.program_id(0) * 256 + tl.arange(0, 256)
+        c = tl.load(C + i, mask=i < N, other=0).to(tl.int32)
+        s = tl.load(S + i, mask=i < N, other=0).to(tl.int32)
+        lo, hi = _decode_fp4_pair_sm90(c, s)
+        tl.store(O + 2 * i, lo, mask=i < N)
+        tl.store(O + 2 * i + 1, hi, mask=i < N)
+
+    codes = (
+        torch.arange(256, device="cuda", dtype=torch.int32)
+        .repeat_interleave(254)
+        .byte()
+    )
+    finite = torch.arange(256, device="cuda", dtype=torch.int32)
+    finite = finite[(finite != 127) & (finite != 255)].byte()
+    scales = finite.repeat(256)
+    out = torch.empty(codes.numel() * 2, dtype=torch.bfloat16, device="cuda")
+    decode[(triton.cdiv(codes.numel(), 256),)](codes, scales, out, codes.numel())
+    lut = torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        device="cuda",
+    )
+    scale = scales.view(torch.float8_e4m3fn).float()
+    ref = (
+        torch.stack(
+            (lut[(codes & 15).long()] * scale, lut[(codes >> 4).long()] * scale), dim=-1
+        )
+        .bfloat16()
+        .reshape(-1)
+    )
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)),
+    reason="SM90 required",
+)
+@pytest.mark.parametrize("rows", [1, 8, 32])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@torch.inference_mode()
+def test_sm90_fp4_sparse_decode_preserves_generic_output(
+    monkeypatch, rows, batch_invariant
+):
+    q, (kc, vc), (ks, vs), req, row_req, seq, idx = _setup(rows, seed=20261210)
+    # Exercise masked selections and noncontiguous request/index row strides.
+    if rows > 1:
+        idx[-1] = -1
+    idx = torch.stack((idx, idx), dim=1)[:, 0]
+    req = torch.stack((req, req), dim=1)[:, 0]
+    args = (q, kc, vc, ks, vs, req, row_req, idx, seq, D**-0.5)
+    monkeypatch.setenv("SGLANG_QSA_FP4_SM90_KERNEL", "0")
+    baseline = qsa_fp4_sparse_decode(*args, batch_invariant=batch_invariant)
+    monkeypatch.setenv("SGLANG_QSA_FP4_SM90_KERNEL", "1")
+    out = qsa_fp4_sparse_decode(*args, batch_invariant=batch_invariant)
+    assert torch.isfinite(out).all()
+    assert torch.equal(out, baseline)
 
 
 if __name__ == "__main__":

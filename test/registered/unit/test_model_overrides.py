@@ -3821,6 +3821,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         def kv_dtype(
             source_model_type="qwen4_moe",
             blackwell=True,
+            sm90=False,
             profile=object(),
             quantization_config=None,
             **kw,
@@ -3853,7 +3854,12 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 ),
             )
             with (
-                override_platform(is_cuda=True, is_blackwell=blackwell, is_sm100=False),
+                override_platform(
+                    is_cuda=True,
+                    is_blackwell=blackwell,
+                    is_sm90=sm90,
+                    is_sm100=False,
+                ),
                 patch(
                     "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
                     return_value=profile,
@@ -3895,8 +3901,15 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         ):
             with self.subTest(**feature):
                 self.assertIsNone(kv_dtype(**feature))
-        with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
+        with self.assertRaisesRegex(ValueError, "requires an SM90 or Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
+        self.assertIsNone(
+            kv_dtype(
+                blackwell=False,
+                sm90=True,
+                kv_cache_dtype="fp4_e4m3_block16",
+            )
+        )
 
     def test_qwen3_5_hybrid_coupled_declaration(self):
         from sglang.srt.arg_groups.model_overrides.qwen3_5 import (

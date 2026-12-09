@@ -321,6 +321,8 @@ class Envs:
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    # Hopper FP4 QSA kernel; False selects the generic direct Triton kernel.
+    SGLANG_QSA_FP4_SM90_KERNEL = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

@@ -106,7 +106,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     import torch
 
     platform = get_platform()
-    fp4_kv_supported = platform.is_cuda and platform.is_blackwell
+    fp4_kv_default_supported = platform.is_cuda and platform.is_blackwell
+    fp4_kv_supported = platform.is_cuda and (platform.is_blackwell or platform.is_sm90)
     fp4_kv_unsupported_features = (
         cfg.attn_cp_size > 1
         or cfg.enable_nvidia_megakernel
@@ -120,7 +121,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     kv_cache_dtype = cfg.kv_cache_dtype
     if (
         kv_cache_dtype == "auto"
-        and fp4_kv_supported
+        and fp4_kv_default_supported
         and hasattr(torch, "float4_e2m1fn_x2")
         and profile is not None
         and getattr(text_config, "source_model_type", None) in QWEN4_MODEL_TYPES
@@ -135,7 +136,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if kv_cache_dtype == "fp4_e4m3_block16":
         if not fp4_kv_supported:
             raise ValueError(
-                "--kv-cache-dtype fp4_e4m3_block16 requires a Blackwell GPU"
+                "--kv-cache-dtype fp4_e4m3_block16 requires an SM90 or Blackwell GPU"
             )
         if fp4_kv_unsupported_features:
             raise ValueError(

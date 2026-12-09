@@ -66,6 +66,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sm90_supported,
     is_sm100_supported,
     is_sm120,
 )
@@ -149,10 +150,10 @@ def _resolve_trtllm_sparse_decode():
     return trtllm_batch_decode_with_kv_cache
 
 
-@lru_cache(maxsize=1)
-def _sm120_fp4_sparse_decode():
-    """SM120 reads the selected KV (FP4 or BF16 pool) in place instead of gathering a copy."""
-    return is_sm120()
+@lru_cache(maxsize=2)
+def _native_fp4_sparse_decode_supported(fp4: bool = True):
+    """Use direct FP4 on SM90; preserve SM120's FP4/BF16 direct paths."""
+    return is_sm120() or (fp4 and is_sm90_supported())
 
 
 @lru_cache(maxsize=1)
@@ -2443,7 +2444,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
         if (
-            _sm120_fp4_sparse_decode()
+            _native_fp4_sparse_decode_supported(fp4=kv_scales is not None)
             and q.dtype == torch.bfloat16
             # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
             and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))
