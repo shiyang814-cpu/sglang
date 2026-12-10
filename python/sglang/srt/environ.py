@@ -323,6 +323,8 @@ class Envs:
     # Qwen4 on SM120: fold each gated hyper-connection combine into the next
     # stage's mix for 1..16 rows (decode and speculative verify).
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Opt-in Qwen4-35B HC mix on Hopper for 1/2/4/8 rows.
+    SGLANG_QWEN4_HC_SMALL = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
